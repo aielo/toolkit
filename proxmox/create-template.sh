@@ -11,7 +11,9 @@
 # Downloads go to /var/lib/vz/template/iso (the "local" storage's ISO folder);
 # a file already there is used as is, not downloaded again.
 #
-#   Cloud image: qemu-guest-agent installed into a copy of the image (with
+#   Cloud image: qemu-guest-agent (lets Proxmox see the VM's IP) and
+#                avahi-daemon (announces the hostname on the LAN, e.g.
+#                name.local) installed into a copy of the image (with
 #                virt-customize, from libguestfs-tools), imported as the disk,
 #                cloud-init drive attached (user, SSH keys, DHCP), then
 #                converted to a template. The download itself stays untouched.
@@ -52,6 +54,8 @@ main() {
 
   # Where images are downloaded to and used from: the "local" storage's ISO dir.
   local iso_dir=/var/lib/vz/template/iso iso_storage=local
+  # Installed into every cloud-image template.
+  local -a packages=(qemu-guest-agent avahi-daemon)
 
   # ---------------------------------------------------------------- checks
   [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"
@@ -99,9 +103,9 @@ main() {
     *) die "unknown file type: $file (expected .iso, .img, .qcow2 or .raw)" ;;
   esac
 
-  # Cloud images get qemu-guest-agent installed with virt-customize.
+  # Cloud images get packages installed with virt-customize.
   if [[ $kind == image ]] && ! command -v virt-customize >/dev/null; then
-    warn "virt-customize is needed to install qemu-guest-agent into the image"
+    warn "this host doesn't have virt-customize (package libguestfs-tools); it's used to install ${packages[*]} into the image"
     confirm "Install libguestfs-tools on this host now (apt)?" ||
       die "cancelled: install it with  apt install libguestfs-tools  and re-run"
     DEBIAN_FRONTEND=noninteractive apt-get -q update </dev/null
@@ -164,7 +168,7 @@ EOF
   if [[ $kind == image ]]; then
     cat <<EOF
   Cloud-init user $ciuser, keys ${sshkeys:-none}, password $([[ -n $cipassword ]] && echo set || echo none), DHCP
-  Installed  qemu-guest-agent
+  Installed  ${packages[*]}
 EOF
   fi
   echo
@@ -198,10 +202,10 @@ EOF
     log "Copying the image to $workdir"
     cp --sparse=always "$dest" "$work"
 
-    log "Installing qemu-guest-agent into the image"
+    log "Installing ${packages[*]} into the image"
     # An empty machine-id: each clone generates its own on first boot.
     LIBGUESTFS_BACKEND=direct virt-customize -a "$work" \
-      --install qemu-guest-agent \
+      --install "$(IFS=,; echo "${packages[*]}")" \
       --run-command 'truncate -s 0 /etc/machine-id' ||
       die "virt-customize failed: nothing was created"
   fi
@@ -232,7 +236,7 @@ EOF
 VM $id ($name) is created. Next:
 
   1. Proxmox UI > VM $id > Start, then Console: install the OS
-     (install the OpenSSH server and qemu-guest-agent).
+     (install the OpenSSH server, qemu-guest-agent and avahi-daemon).
   2. Shut it down, detach the ISO and make it a template:
        qm set $id --ide2 none,media=cdrom
        qm template $id
