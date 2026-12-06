@@ -11,8 +11,10 @@
 # Downloads go to /var/lib/vz/template/iso (the "local" storage's ISO folder);
 # a file already there is used as is, not downloaded again.
 #
-#   Cloud image: imported as the disk, cloud-init drive attached
-#                (user, SSH keys, DHCP), then converted to a template.
+#   Cloud image: qemu-guest-agent installed into a copy of the image (with
+#                virt-customize, from libguestfs-tools), imported as the disk,
+#                cloud-init drive attached (user, SSH keys, DHCP), then
+#                converted to a template. The download itself stays untouched.
 #   ISO:         VM created with it attached. Install the OS from the
 #                console, then run: qm template <id>
 # =============================================================================
@@ -97,6 +99,16 @@ main() {
     *) die "unknown file type: $file (expected .iso, .img, .qcow2 or .raw)" ;;
   esac
 
+  # Cloud images get qemu-guest-agent installed with virt-customize.
+  if [[ $kind == image ]] && ! command -v virt-customize >/dev/null; then
+    warn "virt-customize is needed to install qemu-guest-agent into the image"
+    confirm "Install libguestfs-tools on this host now (apt)?" ||
+      die "cancelled: install it with  apt install libguestfs-tools  and re-run"
+    DEBIAN_FRONTEND=noninteractive apt-get -q update </dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -y -q install libguestfs-tools </dev/null
+    command -v virt-customize >/dev/null || die "virt-customize still not found after installing libguestfs-tools"
+  fi
+
   local sha256
   ask sha256 "SHA256 checksum (blank to skip)" "" v_sha256
 
@@ -152,6 +164,7 @@ EOF
   if [[ $kind == image ]]; then
     cat <<EOF
   Cloud-init user $ciuser, keys ${sshkeys:-none}, password $([[ -n $cipassword ]] && echo set || echo none), DHCP
+  Installed  qemu-guest-agent
 EOF
   fi
   echo
@@ -170,6 +183,27 @@ EOF
     log "Checking SHA256"
     echo "${sha256,,}  $dest" | sha256sum -c --quiet - ||
       die "checksum mismatch: delete $dest and re-run"
+  fi
+
+  # ---------------------------------------------------------------- customize
+  # Changes go into a copy, so the download stays pristine for the next build.
+  local work=''
+  if [[ $kind == image ]]; then
+    local workdir
+    workdir=$(mktemp -d /var/tmp/create-template.XXXXXX)
+    # Expanded now: $workdir is a local, gone by the time the script exits.
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf %q "$workdir")" EXIT
+    work=$workdir/$file
+    log "Copying the image to $workdir"
+    cp --sparse=always "$dest" "$work"
+
+    log "Installing qemu-guest-agent into the image"
+    # An empty machine-id: each clone generates its own on first boot.
+    LIBGUESTFS_BACKEND=direct virt-customize -a "$work" \
+      --install qemu-guest-agent \
+      --run-command 'truncate -s 0 /etc/machine-id' ||
+      die "virt-customize failed: nothing was created"
   fi
 
   # ---------------------------------------------------------------- create
@@ -211,7 +245,7 @@ EOF
     --serial0 socket --vga serial0
 
   log "Importing $file as the disk"
-  qm set "$id" --scsi0 "$storage:0,import-from=$dest,discard=on,ssd=1,iothread=1"
+  qm set "$id" --scsi0 "$storage:0,import-from=$work,discard=on,ssd=1,iothread=1"
   qm resize "$id" scsi0 "${disk}G"
 
   log "Configuring cloud-init"
