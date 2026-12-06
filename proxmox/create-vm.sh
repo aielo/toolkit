@@ -154,17 +154,20 @@ main() {
   ask memory "Memory (MB)" "${tpl_memory:-2048}" v_posint
   ask disk "Disk size (GB)" "$tpl_disk" v_disk
 
-  local ciuser='' sshkeys='' cipassword='' address=dhcp gateway='' dns=''
+  local ciuser='' sshkeys='' cipassword='' pw_generated=0 address=dhcp gateway='' dns=''
   local fb_src='' fb_name='' fb_args='' fb_dir='' fb_sum='' snip_storage='' snip_enable=0 workdir=''
   if ((has_ci)); then
     echo
     log "User and network (cloud-init)"
     ask ciuser "User" "$(cfg ciuser)" v_required
     ask sshkeys "SSH public keys file (blank keeps the template's: $tpl_keys key(s))" "" v_keyfile
-    read -rsp "Password (blank keeps the template's, hidden): " cipassword </dev/tty || die "aborted"
+    read -rsp "Password (blank generates a random one, shown at the end; hidden): " cipassword </dev/tty || die "aborted"
     echo
-    if [[ -z $sshkeys && $tpl_keys == 0 && -z $cipassword && -z $(cfg cipassword) ]]; then
-      warn "no SSH keys and no password: you won't be able to log in"
+    if [[ -z $cipassword ]]; then
+      # 20 characters without look-alikes (0/O, 1/l/I): easy to read back and type.
+      cipassword=$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 20 || true)
+      [[ ${#cipassword} -eq 20 ]] || die "could not generate a password"
+      pw_generated=1
     fi
 
     # The VM joins the host's network through the template's bridge: use the
@@ -324,9 +327,9 @@ main() {
   Hardware   $cores cores, $memory MB, ${disk} GB
 EOF
   if ((has_ci)); then
-    local keys_desc="template's ($tpl_keys)" pw_desc="template's"
+    local keys_desc="template's ($tpl_keys)" pw_desc="yours"
     [[ -n $sshkeys ]] && keys_desc=$sshkeys
-    [[ -n $cipassword ]] && pw_desc=new
+    ((pw_generated)) && pw_desc="random (shown at the end)"
     cat <<EOF
   User       $ciuser, keys: $keys_desc, password: $pw_desc
   Network    $network
@@ -362,7 +365,7 @@ EOF
   if ((has_ci)); then
     set+=(--ciuser "$ciuser")
     [[ -n $sshkeys ]] && set+=(--sshkeys "$sshkeys")
-    [[ -n $cipassword ]] && set+=(--cipassword "$cipassword")
+    set+=(--cipassword "$cipassword")
     if [[ $address == dhcp ]]; then
       set+=(--ipconfig0 ip=dhcp)
     else
@@ -451,6 +454,13 @@ EOF
 The first-boot script runs after the updates. Follow it, then check the result:
   ssh $ciuser@$at sudo tail -f /var/log/cloud-init-output.log
   ssh $ciuser@$at cloud-init status --long
+EOF
+  fi
+  if ((pw_generated)); then
+    cat <<EOF
+
+Password for $ciuser (generated; shown only now, so save it):
+  $cipassword
 EOF
   fi
   cat <<EOF
