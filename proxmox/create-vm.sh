@@ -84,16 +84,12 @@ main() {
   }
   v_keyfile() { [[ -z $1 || -r $1 ]] || { echo "file not readable (blank keeps the template's)"; return 1; }; }
   v_ip() { is_ipv4 "$1" || { echo "an IPv4 address, e.g. 192.168.1.1"; return 1; }; }
+  # Only the format is enforced here; everything else is a warning (see below).
   v_address() {
     [[ $1 == dhcp ]] && return 0
-    local addr=${1%/*} prefix=${1##*/}
-    [[ $1 == */* && $prefix =~ ^[0-9]{1,2}$ ]] && is_ipv4 "$addr" && ((10#$prefix >= 8 && 10#$prefix <= 30)) ||
-      { echo "dhcp, or an address with its prefix, e.g. 192.168.1.50/24"; return 1; }
-    # Best effort: a device that blocks ping won't be noticed.
-    if command -v ping >/dev/null && ping -c 1 -W 1 "$addr" >/dev/null 2>&1; then
-      echo "$addr already answers on the network: pick another address"
-      return 1
-    fi
+    local prefix=${1##*/}
+    is_ipv4 "${1%/*}" && { [[ $1 != */* ]] || { [[ $prefix =~ ^[0-9]{1,2}$ ]] && ((10#$prefix >= 1 && 10#$prefix <= 32)); }; } ||
+      { echo "dhcp, or an IPv4 address like 192.168.1.50 (optionally with /prefix)"; return 1; }
   }
 
   # ---------------------------------------------------------------- template
@@ -159,12 +155,59 @@ main() {
       warn "no SSH keys and no password: you won't be able to log in"
     fi
 
-    ask address "IP address (dhcp, or e.g. 192.168.1.50/24)" "dhcp" v_address
+    # The VM joins the host's network through the template's bridge: use the
+    # host's address on it (subnet size) and its default gateway as defaults.
+    local bridge host_cidr='' host_gw='' host_prefix=24
+    bridge=$(cfg net0 | sed -n 's/.*bridge=\([^,]*\).*/\1/p')
+    if [[ -n $bridge ]]; then
+      host_cidr=$(ip -4 -o addr show dev "$bridge" 2>/dev/null | awk '{ print $4; exit }' || true)
+    fi
+    [[ $host_cidr == */* ]] && host_prefix=${host_cidr#*/}
+    host_gw=$(ip -4 route show default 2>/dev/null | awk '{ print $3; exit }' || true)
+
+    # Doubtful addresses get a warning and a "use it anyway?", never a refusal.
+    local a p m ai issue
+    local -a issues
+    while true; do
+      ask address "IP address (dhcp, or e.g. 192.168.1.50)" "dhcp" v_address
+      [[ $address == dhcp ]] && break
+      [[ $address == */* ]] || address+=/$host_prefix
+      a=${address%/*} p=${address#*/}
+      m=$(((0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF)) ai=$(ip2int "$a")
+      issues=()
+      ((p >= 8 && p <= 30)) || issues+=("/$p is an unusual network size (most are /16 to /24)")
+      if ((p <= 30)); then
+        ((ai == (ai & m))) && issues+=("$a is the network's own address, not usable by a device")
+        ((ai == (ai | (~m & 0xFFFFFFFF)))) && issues+=("$a is the network's broadcast address, not usable by a device")
+      fi
+      if [[ $host_cidr == */* ]]; then
+        local hi hm
+        hi=$(ip2int "${host_cidr%/*}") hm=$(((0xFFFFFFFF << (32 - ${host_cidr#*/})) & 0xFFFFFFFF))
+        (((ai & hm) == (hi & hm))) ||
+          issues+=("$a is outside Proxmox's network on $bridge ($(int2ip $((hi & hm)))/${host_cidr#*/})")
+      fi
+      # Best effort: a device that blocks ping won't be noticed.
+      if command -v ping >/dev/null && ping -c 1 -W 1 "$a" >/dev/null 2>&1; then
+        issues+=("$a already answers ping: another device may be using it")
+      fi
+      ((${#issues[@]} == 0)) && break
+      for issue in "${issues[@]}"; do warn "$issue"; done
+      confirm "Use $address anyway?" && break
+    done
+
     if [[ $address != dhcp ]]; then
-      # Default gateway: the first address of the subnet, usually the router.
-      local prefix=${address#*/} mask
-      mask=$(((0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF))
-      ask gateway "Gateway" "$(int2ip $((($(ip2int "${address%/*}") & mask) + 1)))" v_ip
+      # Default gateway: the host's, if it's on the VM's subnet; else the subnet's first address.
+      local default_gw
+      default_gw=$(int2ip $(((ai & m) + 1)))
+      if [[ -n $host_gw ]] && is_ipv4 "$host_gw" && (((($(ip2int "$host_gw") & m)) == (ai & m))); then
+        default_gw=$host_gw
+      fi
+      while true; do
+        ask gateway "Gateway" "$default_gw" v_ip
+        ((($(ip2int "$gateway") & m) == (ai & m))) && break
+        warn "$gateway is outside $address's network: the VM won't be able to reach it"
+        confirm "Use $gateway anyway?" && break
+      done
       ask dns "DNS server" "$gateway" v_ip
     fi
   else
