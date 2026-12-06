@@ -12,6 +12,13 @@
 # The VM is a full clone (independent of the template), with delete protection
 # on. Cloud-init sets its hostname (the VM name), user, keys and network (DHCP
 # or a fixed IP), and installs updates on first boot.
+#
+# Optional first-boot script: any script file on this host (or a URL), run once
+# as root with the arguments you give, after first-boot updates, like you'd run
+# it by hand on any Ubuntu box. For scripts that use files next to them, its
+# whole folder can come along (to /opt/<folder>). It travels as cloud-init
+# vendor data in a snippet, which is removed again once the VM has started.
+# Output: /var/log/cloud-init-output.log in the VM.
 # =============================================================================
 
 # Everything runs inside main(): a truncated download can't run half a script.
@@ -48,7 +55,7 @@ main() {
   # ---------------------------------------------------------------- checks
   [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"
   local c
-  for c in qm pvesh perl; do
+  for c in qm pvesh pvesm perl; do
     command -v "$c" >/dev/null || die "$c not found: run this on the Proxmox host"
   done
 
@@ -81,6 +88,10 @@ main() {
   v_disk() {
     v_posint "$1" || return 1
     (($1 >= tpl_disk)) || { echo "can't be smaller than the template's disk (${tpl_disk} GB)"; return 1; }
+  }
+  v_fbsrc() {
+    [[ -z $1 || $1 =~ ^https?://[^[:space:]]+$ || (-f $1 && -r $1) ]] ||
+      { echo "a script file on this host, an http(s) URL, or blank"; return 1; }
   }
   v_keyfile() { [[ -z $1 || -r $1 ]] || { echo "file not readable (blank keeps the template's)"; return 1; }; }
   v_ip() { is_ipv4 "$1" || { echo "an IPv4 address, e.g. 192.168.1.1"; return 1; }; }
@@ -144,6 +155,7 @@ main() {
   ask disk "Disk size (GB)" "$tpl_disk" v_disk
 
   local ciuser='' sshkeys='' cipassword='' address=dhcp gateway='' dns=''
+  local fb_src='' fb_name='' fb_args='' fb_dir='' fb_sum='' snip_storage='' snip_enable=0 workdir=''
   if ((has_ci)); then
     echo
     log "User and network (cloud-init)"
@@ -210,8 +222,96 @@ main() {
       done
       ask dns "DNS server" "$gateway" v_ip
     fi
+
+    echo
+    log "First-boot script (optional)"
+    ask fb_src "Script to run once on first boot (file or URL, blank for none)" "" v_fbsrc
+    if [[ -n $fb_src ]]; then
+      ask fb_args "Arguments (blank for none)" ""
+      if [[ $fb_src =~ ^https?:// ]]; then
+        fb_name=${fb_src%%[?#]*}
+        fb_name=${fb_name##*/}
+      else
+        fb_src=$(realpath "$fb_src")
+        fb_name=$(basename "$fb_src")
+        if confirm "Copy the rest of $(dirname "$fb_src") along too (for scripts that use files next to them)?"; then
+          fb_dir=$(dirname "$fb_src")
+          [[ $fb_dir != / ]] || die "won't copy the whole filesystem: put the script in its own folder"
+        fi
+      fi
+      [[ -n $fb_name && $fb_name != . && $fb_name != .. ]] || fb_name=firstboot.sh
+    fi
   else
     warn "template $tpl has no cloud-init drive: user, SSH keys and IP can't be set, the VM keeps what's installed"
+  fi
+
+  # ---------------------------------------------------------------- first-boot payload
+  if [[ -n $fb_src ]]; then
+    workdir=$(mktemp -d /var/tmp/create-vm.XXXXXX)
+    # Expanded now: $workdir is a local, gone by the time the script exits.
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf %q "$workdir")" EXIT
+
+    # Shell-quote for the VM's /bin/sh: 'it'\''s' style works in any POSIX shell.
+    shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+    local payload=$workdir/payload target run opt_dir=''
+    if [[ -n $fb_dir ]]; then
+      opt_dir=$(basename "$fb_dir")
+      opt_dir=/opt/${opt_dir//[^a-zA-Z0-9._-]/-}
+      # Owned by root in the VM, whoever owns the files here; .git stays behind.
+      tar -C "$fb_dir" --exclude=.git --owner=0 --group=0 -czf "$payload" .
+      target=/run/firstboot/payload.tar.gz
+      run="mkdir -p $opt_dir
+    tar --no-same-owner -xzf $target -C $opt_dir
+    rm -f $target
+    cd $opt_dir
+    chmod +x $(shq "$fb_name")
+    ./$(shq "$fb_name")${fb_args:+ $fb_args}"
+    else
+      fb_name=${fb_name//[^a-zA-Z0-9._-]/-}
+      if [[ $fb_src =~ ^https?:// ]]; then
+        log "Downloading $fb_src"
+        curl -fsSL --retry 3 -o "$payload" "$fb_src" || die "can't download $fb_src"
+      else
+        cp "$fb_src" "$payload"
+      fi
+      target=/run/firstboot/$fb_name
+      run="cd /run/firstboot
+    ./$fb_name${fb_args:+ $fb_args}"
+    fi
+    fb_sum=$(sha256sum "$payload" | cut -c1-16)
+
+    # Vendor data sits next to the user-data Proxmox generates (user, keys,
+    # network), which has no write_files or runcmd of its own to clash with.
+    {
+      echo '#cloud-config'
+      echo '# Written by create-vm.sh: runs a script once, on first boot.'
+      echo 'write_files:'
+      echo "  - path: '$target'"
+      echo '    encoding: b64'
+      echo "    permissions: '0700'"
+      echo "    content: $(base64 -w0 "$payload")"
+      echo 'runcmd:'
+      echo '  - |'
+      echo '    set -e'
+      echo '    export HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+      echo '    echo "==> first-boot script: start"'
+      echo "    $run"
+      echo '    echo "==> first-boot script: done"'
+    } >"$workdir/vendor.yaml"
+
+    # Proxmox caps all cloud-init data at 3 MiB; leave room for the rest.
+    local size
+    size=$(stat -c %s "$workdir/vendor.yaml")
+    ((size <= 2621440)) || die "first-boot payload too big ($((size / 1024)) KB, max 2560 KB once encoded): trim the folder"
+
+    # Snippets need a storage that allows them; "local" doesn't by default.
+    snip_storage=$(pvesm status --content snippets 2>/dev/null | awk 'NR > 1 && $3 == "active" { print $1 }' |
+      awk '$1 == "local" { l = 1 } NR == 1 { f = $1 } END { print (l ? "local" : f) }')
+    if [[ -z $snip_storage ]]; then
+      pvesm status --storage local >/dev/null 2>&1 || die "no storage allows snippets, and there's no 'local' storage to enable them on"
+      snip_storage=local snip_enable=1
+    fi
   fi
 
   # ---------------------------------------------------------------- summary
@@ -231,6 +331,21 @@ EOF
   User       $ciuser, keys: $keys_desc, password: $pw_desc
   Network    $network
 EOF
+    if [[ -n $fb_src ]]; then
+      local kb=$(($(stat -c %s "$workdir/payload") / 1024 + 1))
+      if [[ -n $fb_dir ]]; then
+        cat <<EOF
+  First boot $fb_src, with its folder ($kb KB, sha256 $fb_sum)
+             copied to $opt_dir, runs as root: ./$fb_name${fb_args:+ $fb_args}
+EOF
+      else
+        cat <<EOF
+  First boot $fb_src ($kb KB, sha256 $fb_sum)
+             runs as root: ./$fb_name${fb_args:+ $fb_args}
+EOF
+      fi
+      ((snip_enable)) && echo "  Snippets   will be enabled on storage 'local' (needed to pass the script)"
+    fi
   fi
   echo
   confirm "Create and start it?" || die "cancelled, nothing changed"
@@ -242,11 +357,8 @@ EOF
   qm clone "$tpl" "$id" --name "$name" --full 1
 
   log "Applying settings"
-  local -a set=(
-    --cores "$cores"
-    --memory "$memory"
-    --description "Created by create-vm.sh on $(date '+%Y-%m-%d %H:%M') from template $tpl (${templates[$tpl]})."
-  )
+  local notes="Created by create-vm.sh on $(date '+%Y-%m-%d %H:%M') from template $tpl (${templates[$tpl]})."
+  local -a set=(--cores "$cores" --memory "$memory")
   if ((has_ci)); then
     set+=(--ciuser "$ciuser")
     [[ -n $sshkeys ]] && set+=(--sshkeys "$sshkeys")
@@ -257,7 +369,28 @@ EOF
       set+=(--ipconfig0 "ip=$address,gw=$gateway" --nameserver "$dns")
     fi
   fi
-  qm set "$id" "${set[@]}"
+
+  local snip_path=''
+  if [[ -n $fb_src ]]; then
+    if ((snip_enable)); then
+      local content
+      content=$(pvesh get /storage/local --output-format json | perl -MJSON::PP -0777 -ne 'print decode_json($_)->{content} // ""')
+      log "Enabling snippets on storage 'local' (content: ${content:+$content,}snippets)"
+      pvesm set local --content "${content:+$content,}snippets"
+    fi
+    local snip_vol=$snip_storage:snippets/create-vm-$id.yaml
+    snip_path=$(pvesm path "$snip_vol")
+    mkdir -p "$(dirname "$snip_path")"
+    install -m 0600 "$workdir/vendor.yaml" "$snip_path"
+    # Removed once the VM has started (or if anything fails): the script and
+    # anything in its folder should not linger on the host.
+    # shellcheck disable=SC2064
+    trap "qm set $id --delete cicustom >/dev/null 2>&1 || true; rm -rf $(printf %q "$snip_path") $(printf %q "$workdir")" EXIT
+    set+=(--cicustom "vendor=$snip_vol")
+    # The source and checksum only: the command line may hold secrets.
+    notes+=" First-boot script: $fb_src (sha256 $fb_sum)."
+  fi
+  qm set "$id" "${set[@]}" --description "$notes"
 
   if ((disk > tpl_disk)); then
     log "Growing the disk to ${disk} GB"
@@ -270,6 +403,15 @@ EOF
 
   log "Starting VM $id"
   qm start "$id"
+
+  if [[ -n $snip_path ]]; then
+    # The cloud-init drive was built at start: the snippet isn't needed anymore.
+    # (Vendor data isn't part of the instance-id, so this doesn't re-run cloud-init.)
+    qm set "$id" --delete cicustom >/dev/null
+    rm -f "$snip_path"
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf %q "$workdir")" EXIT
+  fi
 
   # ---------------------------------------------------------------- wait for IP
   # The guest agent reports the VM's address once it's up (first boot: ~1 min).
@@ -301,6 +443,15 @@ EOF
     echo "VM $id ($name) is started, but didn't report an IP in time."
     echo "Check its Summary page in the Proxmox UI, or run later:"
     echo "  qm guest cmd $id network-get-interfaces"
+  fi
+  if [[ -n $fb_src ]]; then
+    local at=${ip:-<ip>}
+    cat <<EOF
+
+The first-boot script runs after the updates. Follow it, then check the result:
+  ssh $ciuser@$at sudo tail -f /var/log/cloud-init-output.log
+  ssh $ciuser@$at cloud-init status --long
+EOF
   fi
   cat <<EOF
 
