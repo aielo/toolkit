@@ -19,7 +19,43 @@
 # whole folder can come along (to /opt/<folder>). It travels as cloud-init
 # vendor data in a snippet, which is removed again once the VM has started.
 # Output: /var/log/cloud-init-output.log in the VM.
+#
+# Options answer the matching questions, so other scripts can drive this one;
+# anything not given is still asked. See --help.
 # =============================================================================
+
+usage() {
+  cat <<'EOF'
+Usage: create-vm.sh [options]
+
+Every option answers one question; questions without an option are still asked.
+Without a terminal, those take their default instead (it stops if there is
+none, like the name), and --yes is needed to create the VM.
+
+  --template ID          template to clone           default: the newest template
+  --id N                 VM ID                       default: next free ID
+  --name NAME            VM name and hostname
+  --cores N              CPU cores                   default: the template's
+  --memory MB            memory                      default: the template's
+  --disk GB              disk size (can only grow)   default: the template's
+  --user NAME            cloud-init user             default: the template's
+  --ssh-keys FILE        public keys file            default: the template's keys
+  --password-file FILE   password from a file (first line)
+  --random-password      generate a password (shown at the end, and in --result)
+  --ip ADDR              dhcp, or an address like 192.168.1.50[/prefix]
+  --gateway IP           default: the host's gateway (fixed IP only)
+  --dns IP               default: the gateway (fixed IP only)
+  --script FILE|URL      script to run once as root on first boot
+  --script-args "ARGS"   its arguments, as you'd type them in a shell
+  --script-folder        also copy the script's folder (to /opt/<folder>)
+  --no-script-folder     copy only the script
+  --no-script            no first-boot script
+  --yes                  don't ask for confirmation; go ahead despite warnings
+  --result FILE          write VM_ID, VM_NAME, VM_IP, VM_USER, VM_PASSWORD as
+                         shell variables (mode 600), for scripts that call this one
+  -h, --help             this help
+EOF
+}
 
 # Everything runs inside main(): a truncated download can't run half a script.
 main() {
@@ -32,12 +68,48 @@ main() {
   log() { printf '\e[1;34m==>\e[0m %s\n' "$*"; }
   warn() { printf '\e[33mwarn\e[0m %s\n' "$*" >&2; }
 
-  # Read from the terminal, so prompts work even when the script is piped in.
-  [[ -r /dev/tty ]] || die "no terminal: this script is interactive"
+  # Options: values keyed by name without the dashes; flags are set to 1.
+  local -A opt=()
+  while (($#)); do
+    case $1 in
+      --template | --id | --name | --cores | --memory | --disk | --user | --ssh-keys | --password-file | \
+        --ip | --gateway | --dns | --script | --script-args | --result)
+        (($# >= 2)) || die "$1 needs a value"
+        opt[${1#--}]=$2
+        shift 2
+        ;;
+      --random-password | --script-folder | --no-script-folder | --no-script | --yes)
+        opt[${1#--}]=1
+        shift
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      *) die "unknown option: $1 (see --help)" ;;
+    esac
+  done
+  has() { [[ -n ${opt[$1]+x} ]]; }
+  has password-file && has random-password && die "--password-file and --random-password don't go together"
+  has script && has no-script && die "--script and --no-script don't go together"
+  has script-folder && has no-script-folder && die "--script-folder and --no-script-folder don't go together"
+
+  # Questions are read from the terminal, so they work even when the script is
+  # piped in; without one, every answer has to come from an option.
+  tty_ok() { { : </dev/tty; } 2>/dev/null; }
   # ask VAR "Prompt" DEFAULT [CHECK]: CHECK is a function that gets the answer
   # and prints an error (non-zero exit) to make us ask again.
   ask() {
     local __var=$1 __prompt=$2 __def=${3-} __check=${4-} __ans __err
+    if ! tty_ok; then
+      # No one to ask: take the default, if there is a valid one.
+      if [[ -n $__check ]] && ! __err=$($__check "$__def"); then
+        die "no terminal to ask \"$__prompt\" ($__err): pass it as an option (see --help)"
+      fi
+      printf '%s: %s (default, no terminal)\n' "$__prompt" "${__def:-<blank>}"
+      printf -v "$__var" '%s' "$__def"
+      return 0
+    fi
     while true; do
       read -rp "$__prompt${__def:+ [$__def]}: " __ans </dev/tty || die "aborted"
       __ans=${__ans:-$__def}
@@ -46,11 +118,33 @@ main() {
     done
     printf -v "$__var" '%s' "$__ans"
   }
+  # ask_opt VAR KEY "Prompt" DEFAULT [CHECK]: the --KEY option if given (checked
+  # the same way, fatal if invalid), else the question.
+  ask_opt() {
+    local __v=$1 __k=$2 __e
+    if has "$__k"; then
+      if [[ -n ${5-} ]] && ! __e=$($5 "${opt[$__k]}"); then die "--$__k ${opt[$__k]}: $__e"; fi
+      printf -v "$__v" '%s' "${opt[$__k]}"
+    else
+      ask "$__v" "$3" "${4-}" "${5-}"
+    fi
+  }
   confirm() {
     local ans
+    tty_ok || die "no terminal to ask \"$1\": pass it as an option, or --yes (see --help)"
     read -rp "$1 [y/N]: " ans </dev/tty || die "aborted"
     [[ ${ans,,} == y || ${ans,,} == yes ]]
   }
+  # For warnings: --yes goes ahead, otherwise ask.
+  confirm_or_yes() {
+    if has yes; then
+      warn "going ahead anyway (--yes)"
+      return 0
+    fi
+    confirm "$1"
+  }
+  # Shell-quote for /bin/sh: 'it'\''s' style works in any POSIX shell.
+  shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
 
   # ---------------------------------------------------------------- checks
   [[ $EUID -eq 0 ]] || die "run as root on the Proxmox host"
@@ -116,11 +210,11 @@ main() {
 
   local default_tpl=''
   for vmid in $(printf '%s\n' "${!templates[@]}" | sort -n); do
-    printf '  %-6s %s\n' "$vmid" "${templates[$vmid]}"
+    has template || printf '  %-6s %s\n' "$vmid" "${templates[$vmid]}"
     default_tpl=$vmid # the highest ID: usually the newest
   done
   local tpl
-  ask tpl "Template ID" "$default_tpl" v_template
+  ask_opt tpl template "Template ID" "$default_tpl" v_template
 
   # Read the template's settings: they're the defaults below.
   local tpl_cfg
@@ -146,23 +240,29 @@ main() {
   echo
   log "VM settings"
   local id name cores memory disk
-  ask id "VM ID" "$(pvesh get /cluster/nextid)" v_id
-  ask name "Name (also the hostname)" "" v_name
+  ask_opt id id "VM ID" "$(pvesh get /cluster/nextid)" v_id
+  ask_opt name name "Name (also the hostname)" "" v_name
   local tpl_cores tpl_memory
   tpl_cores=$(cfg cores) tpl_memory=$(cfg memory)
-  ask cores "CPU cores" "${tpl_cores:-1}" v_posint
-  ask memory "Memory (MB)" "${tpl_memory:-2048}" v_posint
-  ask disk "Disk size (GB)" "$tpl_disk" v_disk
+  ask_opt cores cores "CPU cores" "${tpl_cores:-1}" v_posint
+  ask_opt memory memory "Memory (MB)" "${tpl_memory:-2048}" v_posint
+  ask_opt disk disk "Disk size (GB)" "$tpl_disk" v_disk
 
   local ciuser='' sshkeys='' cipassword='' pw_generated=0 address=dhcp gateway='' dns=''
   local fb_src='' fb_name='' fb_args='' fb_dir='' fb_sum='' snip_storage='' snip_enable=0 workdir=''
   if ((has_ci)); then
     echo
     log "User and network (cloud-init)"
-    ask ciuser "User" "$(cfg ciuser)" v_required
-    ask sshkeys "SSH public keys file (blank keeps the template's: $tpl_keys key(s))" "" v_keyfile
-    read -rsp "Password (blank generates a random one, shown at the end; hidden): " cipassword </dev/tty || die "aborted"
-    echo
+    ask_opt ciuser user "User" "$(cfg ciuser)" v_required
+    ask_opt sshkeys ssh-keys "SSH public keys file (blank keeps the template's: $tpl_keys key(s))" "" v_keyfile
+    if has password-file; then
+      [[ -r ${opt[password-file]} ]] || die "--password-file: can't read ${opt[password-file]}"
+      IFS= read -r cipassword <"${opt[password-file]}" || true
+      [[ -n $cipassword ]] || die "--password-file: ${opt[password-file]} has no password on its first line"
+    elif ! has random-password && tty_ok; then
+      read -rsp "Password (blank generates a random one, shown at the end; hidden): " cipassword </dev/tty || die "aborted"
+      echo
+    fi
     if [[ -z $cipassword ]]; then
       # 20 characters without look-alikes (0/O, 1/l/I): easy to read back and type.
       cipassword=$(tr -dc 'A-HJ-NP-Za-km-z2-9' </dev/urandom | head -c 20 || true)
@@ -184,7 +284,7 @@ main() {
     local a p m ai issue
     local -a issues
     while true; do
-      ask address "IP address (dhcp, or e.g. 192.168.1.50)" "dhcp" v_address
+      ask_opt address ip "IP address (dhcp, or e.g. 192.168.1.50)" "dhcp" v_address
       [[ $address == dhcp ]] && break
       [[ $address == */* ]] || address+=/$host_prefix
       a=${address%/*} p=${address#*/}
@@ -207,7 +307,8 @@ main() {
       fi
       ((${#issues[@]} == 0)) && break
       for issue in "${issues[@]}"; do warn "$issue"; done
-      confirm "Use $address anyway?" && break
+      confirm_or_yes "Use $address anyway?" && break
+      ! has ip || die "cancelled: pick another --ip"
     done
 
     if [[ $address != dhcp ]]; then
@@ -218,26 +319,37 @@ main() {
         default_gw=$host_gw
       fi
       while true; do
-        ask gateway "Gateway" "$default_gw" v_ip
+        ask_opt gateway gateway "Gateway" "$default_gw" v_ip
         ((($(ip2int "$gateway") & m) == (ai & m))) && break
         warn "$gateway is outside $address's network: the VM won't be able to reach it"
-        confirm "Use $gateway anyway?" && break
+        confirm_or_yes "Use $gateway anyway?" && break
+        ! has gateway || die "cancelled: pick another --gateway"
       done
-      ask dns "DNS server" "$gateway" v_ip
+      ask_opt dns dns "DNS server" "$gateway" v_ip
+    elif has gateway || has dns; then
+      warn "--gateway and --dns only apply to a fixed IP; ignored with dhcp"
     fi
 
-    echo
-    log "First-boot script (optional)"
-    ask fb_src "Script to run once on first boot (file or URL, blank for none)" "" v_fbsrc
+    if ! has no-script; then
+      has script || { echo; log "First-boot script (optional)"; }
+      ask_opt fb_src script "Script to run once on first boot (file or URL, blank for none)" "" v_fbsrc
+    fi
     if [[ -n $fb_src ]]; then
-      ask fb_args "Arguments (blank for none)" ""
+      ask_opt fb_args script-args "Arguments (blank for none)" ""
       if [[ $fb_src =~ ^https?:// ]]; then
         fb_name=${fb_src%%[?#]*}
         fb_name=${fb_name##*/}
+        has script-folder && warn "--script-folder doesn't apply to a URL; ignored"
       else
         fb_src=$(realpath "$fb_src")
         fb_name=$(basename "$fb_src")
-        if confirm "Copy the rest of $(dirname "$fb_src") along too (for scripts that use files next to them)?"; then
+        local copy_folder=0
+        if has script-folder; then
+          copy_folder=1
+        elif ! has no-script-folder && tty_ok && confirm "Copy the rest of $(dirname "$fb_src") along too (for scripts that use files next to them)?"; then
+          copy_folder=1
+        fi
+        if ((copy_folder)); then
           fb_dir=$(dirname "$fb_src")
           [[ $fb_dir != / ]] || die "won't copy the whole filesystem: put the script in its own folder"
         fi
@@ -255,8 +367,6 @@ main() {
     # shellcheck disable=SC2064
     trap "rm -rf $(printf %q "$workdir")" EXIT
 
-    # Shell-quote for the VM's /bin/sh: 'it'\''s' style works in any POSIX shell.
-    shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
     local payload=$workdir/payload target run opt_dir=''
     if [[ -n $fb_dir ]]; then
       opt_dir=$(basename "$fb_dir")
@@ -351,7 +461,11 @@ EOF
     fi
   fi
   echo
-  confirm "Create and start it?" || die "cancelled, nothing changed"
+  if has yes; then
+    log "Creating it (--yes)"
+  else
+    confirm "Create and start it?" || die "cancelled, nothing changed"
+  fi
 
   # ---------------------------------------------------------------- create
   trap 'warn "failed: VM $id may be half-built; remove it with: qm destroy $id --purge"' ERR
@@ -469,6 +583,19 @@ First boot installs updates in the background for a few minutes.
 Delete protection is on. To remove the VM later:
   qm set $id --protection 0 && qm stop $id && qm destroy $id --purge
 EOF
+
+  # For scripts that call this one: source the file to get the results.
+  # VM_PASSWORD is set only when it was generated here; VM_IP is empty if none
+  # came. The VM_ prefix keeps sourcing it from clobbering the caller's $USER.
+  if has result; then
+    local pw_out=''
+    ((pw_generated)) && pw_out=$cipassword
+    (
+      umask 077
+      printf 'VM_ID=%s\nVM_NAME=%s\nVM_IP=%s\nVM_USER=%s\nVM_PASSWORD=%s\n' \
+        "$(shq "$id")" "$(shq "$name")" "$(shq "$ip")" "$(shq "$ciuser")" "$(shq "$pw_out")" >"${opt[result]}"
+    ) || die "can't write --result ${opt[result]}"
+  fi
 }
 
 main "$@"
